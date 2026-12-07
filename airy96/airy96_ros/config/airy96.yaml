@@ -1,0 +1,19 @@
+airy96:
+  ros__parameters:
+    input: udp
+    clock: sensor
+    host_address: "0.0.0.0"
+    multicast_group: "0.0.0.0"
+    msop_port: 6699
+    difop_port: 7788
+    imu_port: 6688
+    wait_for_difop: true
+    pcap_path: ""
+    pcap_rate: 1.0
+    pcap_repeat: false
+    pcap_vlan: false
+    lidar_frame: airy96_link
+    imu_frame: airy96_imu_link
+    points_topic: points
+    imu_topic: imu
+

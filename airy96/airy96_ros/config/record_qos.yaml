@@ -1,0 +1,9 @@
+/points:
+  history: keep_last
+  depth: 5
+  reliability: best_effort
+/imu:
+  history: keep_last
+  depth: 50
+  reliability: best_effort
+

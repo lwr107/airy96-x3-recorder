@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+build/
+install/
+log/
+/outputs/
+/paper_methods_and_experiments*.md
+/采集进度-*.md
+*.insv
+*.mp4
+*.mcap
+*.db3
