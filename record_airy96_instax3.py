@@ -86,9 +86,16 @@ def main():
     camera = root / "build/instax3/instax3_sample"
     config = root / "airy96/airy96_ros/config/airy96.yaml"
     if not camera.is_file():
-        camera = Path.home() / "build/instax3/instax3_sample"
-    if not config.is_file():
-        config = Path.home() / "airy96/airy96_ros/config/airy96.yaml"
+        parser.error(f"请先在当前仓库编译 X3 程序：{camera}")
+    camera_cwd = None
+    cache = camera.parent / "CMakeCache.txt"
+    if cache.is_file():
+        for line in cache.read_text().splitlines():
+            if line.startswith("INSTA360_CAMERA_LIBRARY:FILEPATH="):
+                sdk_bin = Path(line.partition("=")[2]).parent.parent / "bin"
+                if (sdk_bin / "jsons").is_dir():
+                    camera_cwd = sdk_bin
+                break
     prefix = subprocess.check_output(["ros2", "pkg", "prefix", "airy96_ros"], text=True).strip()
     lidar = Path(prefix) / "lib/airy96_ros/airy96_node"
     for path in (camera, config, lidar):
@@ -122,6 +129,7 @@ def main():
     def start_camera():
         process = subprocess.Popen(
             [camera, "--card", video, str(args.seconds)], start_new_session=True,
+            cwd=camera_cwd,
             stderr=subprocess.PIPE, text=True, errors="replace",
         )
         timeout = Event()
