@@ -4,7 +4,13 @@ set -eo pipefail
 PROJ="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 source "$PROJ/tools/recorder/common.sh"
 
-usage() { echo 'Usage: bash record.sh [--record NAME SECONDS | --build-only]'; }
+usage() { echo 'Usage: bash record.sh [--record NAME SECONDS [--keep-on-camera | --delete-from-camera] | --build-only]'; }
+
+DELETE_FROM_CAMERA=1
+case "${!#}" in
+    --keep-on-camera) DELETE_FROM_CAMERA=0; set -- "${@:1:$#-1}" ;;
+    --delete-from-camera) set -- "${@:1:$#-1}" ;;
+esac
 
 case "${1:-}" in
     --build-only)
@@ -239,6 +245,18 @@ PY
     local archive_rc=$?
     [[ $rc != 0 ]] || rc=$archive_rc
     release_network
+    if [[ $rc == 0 ]]; then
+        if [[ $DELETE_FROM_CAMERA == 1 ]]; then
+            "$PYTHON" "$TOOLS/clean_camera.py" "$BUILD/x3_transfer" "$OUT" || {
+                rc=$?
+                echo "Archive saved. Retry card cleanup: bash export.sh --delete-from-camera '$OUT'" >&2
+            }
+        fi
+        "$PYTHON" "$TOOLS/clock_map.py" "$OUT" || {
+            rc=$?
+            echo "Archive saved. Retry clock mapping with: bash export.sh --clock-map '$OUT'" >&2
+        }
+    fi
     echo "录制目录 $OUT"
     exit "$rc"
 }

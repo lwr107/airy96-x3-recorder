@@ -20,6 +20,43 @@ from preview_mapping import assess_units, evaluate_assignments, monotone_match, 
 from strict_pairing import join, validate_model
 
 
+class CardCleanupTests(unittest.TestCase):
+    def test_pair_must_match_both_local_hashes_and_download_camera(self):
+        from archive_recording import info
+        from clean_camera import verified_pair
+        with tempfile.TemporaryDirectory() as tmp:
+            session = Path(tmp)
+            (session/"InstaX3").mkdir()
+            report = {"archive_validation": "pass", "camera": {}, "outputs": {}}
+            paths = []
+            for i, lens in enumerate(("00", "10")):
+                stem = "VID_20261216_011039_"+lens+"_088"
+                remote = "/DCIM/Camera01/"+stem+".insv"
+                paths.append(remote)
+                for ext in (".insv", ".mp4"):
+                    local = session/"InstaX3"/(stem+ext)
+                    local.write_bytes(b"original media")
+                    report["outputs"][str(local.relative_to(session))] = info(local)
+                report["camera"][f"lens{i}"] = dict(insv=stem+".insv", mp4=stem+".mp4",
+                    packet_validation={"status": "identical"}, download=dict(sd_path=remote,
+                    camera_serial="testX3", sdk_return=True, progress_complete=True, status="measured"))
+            summary = session/"recording_summary.json"
+            summary.write_text(json.dumps(report))
+            self.assertEqual(verified_pair(session), ("testX3", paths))
+            local.write_bytes(b"modified media")
+            with self.assertRaisesRegex(ValueError, "verification"):
+                verified_pair(session)
+            local.write_bytes(b"original media")
+            report["camera"]["lens1"]["download"]["camera_serial"] = "anotherX3"
+            summary.write_text(json.dumps(report))
+            with self.assertRaisesRegex(ValueError, "serial"):
+                verified_pair(session)
+            report["archive_validation"] = "failed"
+            summary.write_text(json.dumps(report))
+            with self.assertRaisesRegex(ValueError, "validation"):
+                verified_pair(session)
+
+
 class TimingTests(unittest.TestCase):
     def test_ordered_matching_allows_drops_and_uses_each_row_once(self):
         x = [0, 30, 31, 64, 186, 216, 245]
@@ -238,6 +275,28 @@ class ArchiveFrameTests(unittest.TestCase):
                            r["timing_status"]) for r in rows], [
             ("", "400", ".01", "estimated"), ("", "400", "", "inherited_candidate_unverified"),
             ("500", "", ".02", "derived"), ("", "", "", "unmatched")])
+
+
+class MotionClockMapTests(unittest.TestCase):
+    def test_offset_sign_and_unobservable_lags(self):
+        import numpy as np
+        from clock_map import estimate
+
+        ticks = np.arange(2400, dtype=np.int64)*5_000_000
+        origin = 1_797_000_000_000_000_000
+        ref = ticks + origin
+        # A nonrepeating trace sampled on a second clock, then two traces
+        # for which a physical offset cannot be selected.
+        random = np.random.default_rng(741)
+        motion = np.convolve(random.random(len(ticks)), np.ones(8)/8, mode="same")
+        idx = np.arange(300, 2100, 3)
+        shift = 40_000_000_000
+        seed = shift + 80_000_000
+        def fit(trace):
+            return estimate(ref[idx]-shift, trace[idx], (ref, trace), seed)
+        self.assertEqual(fit(motion), (shift, "motion_estimated"))
+        self.assertIsNone(fit(np.ones(len(ticks)))[0])
+        self.assertIsNone(fit(np.sin(ticks/1e9 * 2*np.pi))[0])
 
 
 class AiryClockTests(unittest.TestCase):

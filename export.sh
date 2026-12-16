@@ -7,6 +7,9 @@ source "$PROJ/tools/recorder/common.sh"
 usage() {
     cat <<'EOF'
 Usage:
+  bash export.sh --delete-from-camera SESSION    Delete one verified archived pair from its X3
+  bash export.sh --clear-camera-insv              Permanently erase ALL existing camera INSVs, including unbacked ones
+  bash export.sh --clock-map SESSION                Estimate X3 IMU and lens times on the Airy96 clock
   bash export.sh --resume-export SESSION          Retry the recorded X3 pair transfer and MP4 remux
   bash export.sh --offline SESSION NEW_RESULTS    Analyze raw sensor data and timestamps
   bash export.sh --archive-copy ANALYZED NEW_DIR  Validate and export a compact archive on a new copy
@@ -14,9 +17,28 @@ EOF
 }
 
 case "${1:-}" in
+    --delete-from-camera|--clear-camera-insv)
+        if [[ $1 == --clear-camera-insv ]]; then
+            [[ $# == 1 ]] || { usage; exit 2; }
+        else
+            [[ $# == 2 ]] || { usage; exit 2; }
+        fi
+        exec 9<"$ROOT"
+        flock -n 9 || die 'Another recorder or export is running'
+        build_x3
+        if [[ $1 == --clear-camera-insv ]]; then
+            exec "$BUILD/x3_transfer" clear-camera-insv
+        fi
+        exec "$PYTHON" "$TOOLS/clean_camera.py" "$BUILD/x3_transfer" "$2"
+        ;;
+    --clock-map)
+        [[ $# == 2 ]] || { usage; exit 2; }
+        exec "$PYTHON" "$TOOLS/clock_map.py" "$2"
+        ;;
     --archive-copy)
         [[ $# == 3 ]] || { usage; exit 2; }
-        exec "$PYTHON" "$TOOLS/archive_recording.py" --copy "$2" "$3"
+        "$PYTHON" "$TOOLS/archive_recording.py" --copy "$2" "$3"
+        exec "$PYTHON" "$TOOLS/clock_map.py" "$3"
         ;;
     --offline)
         [[ $# == 3 ]] || { usage; exit 2; }
