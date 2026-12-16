@@ -19,13 +19,13 @@ cmake --build build/instax3 -j
 
 ## 与 Airy96 一起启动
 
-按 [Airy96 构建说明](../airy96/README.md) 构建 ROS 2 节点，并在当前终端加载 ROS 2 和 Airy96 的 `install/setup.bash`。从项目根目录运行以下命令，末尾可加相机序列号。
+在项目根目录按[联合录制说明](../README.md)构建 Airy96 ROS 2 节点。用以下命令录制 10 秒到新会话：
 
 ```bash
-bash start_airy96_instax3.sh x3_capture 10
+bash record.sh --record x3_capture 10
 ```
 
-Airy96 按 `airy96/airy96_ros/config/airy96.yaml` 发布 ROS 2 话题，X3 将 10 秒的视频包和时间戳写入 `x3_capture`。相机采集结束时脚本停止雷达，按 Ctrl+C 可提前结束两路。需要保存雷达数据时，另开终端启动 ROS 2 录包。
+脚本启动 Airy96 和 rosbag，确认点云与 IMU 均已收到后启动 X3 卡录。正常结束时自动下载本次双镜头 INSV，生成 MP4 和时间戳并校验归档。下节描述单独运行预览示例时的数据格式。
 
 ## 采集数据
 

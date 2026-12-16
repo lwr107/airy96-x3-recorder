@@ -1,0 +1,82 @@
+# SHA256 of camera_serial in preview_params.json. Slot 2 identifies the raw offset_v3 file.
+serial_sha256: 6efc90039e894c7b5d7a9bb27102e228fdded1e9a3368b14d543eca73db33b45
+provenance:
+  x3_research/calibration_real/preview_params.json: 5e4e65012ce7d4d284fa142514918e6f40c37de2242d9e875b32826c9ad8c55c
+  calibration_work/airy96_x3_calibration.yaml: f5cfa521cdd0320b9a9e81bc078f46394c4596abd7571d2a8448bc314cd2b089
+  x3_research/insv_calibration/results/camera_intrinsics_2880.yaml: f4b2673c19e705ef51f8ffe519db91d313624c3afe8da451dcc61fb5edb069e5
+  x3_research/calibration_real/calibration_raw/calibration_2_1796916734807061.raw: a5a4c5458f2a77cdffe512c30ec2100521e3d2f5326017d9771c31d804e2939e
+model:
+  model: mei_brown_v3
+  coefficient_order:
+  - k1
+  - k2
+  - k3
+  - p1
+  - p2
+  distortion_coefficient_unit: dimensionless
+  fx_fy_cx_cy_unit: pixel
+  camera_frame_axes: +X right, +Y down, +Z forward
+  pixel_coordinates: zero-based pixel centers, +u right, +v down
+pixel_transform: u_out=0.5*(u_native-96+0.5)-0.5; same for v; focal_out=0.5*focal_native
+lens_mapping: X3 INSV filename convention _00_ -> offset lens 0, _10_ -> offset lens
+  1. Physical side and live Preview stream mapping unverified.
+# From the factory-derived stream1_from_stream0 in the calibration reference above.
+cam1_from_cam0:
+  R:
+  - [-0.9999451526002359, -0.010417910025140458, 0.0010765416847384399]
+  - [-0.010418430888302738, 0.9999456117769082, -0.0004793599173610803]
+  - [-0.0010714892050603965, -0.0004905495008568859, -0.9999993056357942]
+  t_m: [0.001657052373149479, 0.0002938988211310672, -0.02726048117542274]
+reference_size_px:
+- 2880
+- 2880
+lens_00:
+  source: airy96_x3_calibration.yaml#intrinsics.stream0, camera_intrinsics_2880.yaml#candidates.window_resize_pixel_center.cameras[0]
+  offset_lens_index: 0
+  intrinsics:
+    fx: 2303.56
+    fy: 2302.985
+    cx: 1438.345
+    cy: 1444.32
+    K:
+    - - 2303.56
+      - 0
+      - 1438.345
+    - - 0
+      - 2302.985
+      - 1444.32
+    - - 0
+      - 0
+      - 1
+    xi: 1.94817
+  distortion:
+    k1: 0.37881643
+    k2: 1.34681904
+    k3: -4.09548998
+    p1: 1.17e-05
+    p2: 0.00348796
+lens_10:
+  source: airy96_x3_calibration.yaml#intrinsics.stream1, camera_intrinsics_2880.yaml#candidates.window_resize_pixel_center.cameras[1]
+  offset_lens_index: 1
+  intrinsics:
+    fx: 2305.505
+    fy: 2305.23
+    cx: 1447.685
+    cy: 1441.245
+    K:
+    - - 2305.505
+      - 0
+      - 1447.685
+    - - 0
+      - 2305.23
+      - 1441.245
+    - - 0
+      - 0
+      - 1
+    xi: 1.94817
+  distortion:
+    k1: 0.39102185
+    k2: 1.28589106
+    k3: -3.95515728
+    p1: -0.00193233
+    p2: 0.00142871

@@ -2,6 +2,7 @@
 
 #include <charconv>
 #include <csignal>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -45,21 +46,46 @@ int main(int argc, char** argv) {
         if (!std::filesystem::create_directory(output)) {
             throw std::runtime_error("Output directory already exists");
         }
-        imu.open(output / "imu.csv");
-        imu << "camera_timestamp_us,host_monotonic_ns,ax,ay,az,gx,gy,gz\n"
-            << std::fixed << std::setprecision(9);
-        if (!imu) throw std::runtime_error("Cannot create imu.csv");
-        camera.start([&](const instax3::ImuSample& s) {
-            std::lock_guard<std::mutex> lock(imu_mutex);
-            imu << s.camera_timestamp_us << ',' << s.host_monotonic_ns << ','
-                << s.ax << ',' << s.ay << ',' << s.az << ','
-                << s.gx << ',' << s.gy << ',' << s.gz << '\n';
-            if (imu) ++imu_count;
-        }, !card);
+        const char* schema = std::getenv("X3_TIMING_LOG_SCHEMA");
+        const bool raw_only = card && schema && std::string_view(schema) == "raw-v4.3";
+        instax3::ImuCallback handle_imu;
+        if (!raw_only) {
+            imu.open(output / "imu.csv");
+            imu << "camera_timestamp_us,host_monotonic_ns,batch_callback_host_unix_ns,ax,ay,az,gx,gy,gz\n"
+                << std::fixed << std::setprecision(9);
+            if (!imu) throw std::runtime_error("Cannot create imu.csv");
+            handle_imu = [&](const instax3::ImuSample& s) {
+                std::lock_guard<std::mutex> lock(imu_mutex);
+                imu << s.camera_timestamp_us << ',' << s.host_monotonic_ns << ','
+                    << s.host_unix_ns << ','<< s.ax << ',' << s.ay << ',' << s.az << ','
+                    << s.gx << ',' << s.gy << ',' << s.gz << '\n';
+                if (imu) ++imu_count;
+            };
+        }
+        camera.start(handle_imu, true);
         if (card) {
             std::ofstream files;
             files.exceptions(std::ios::failbit | std::ios::badbit);
             files.open(output / "camera_files.txt");
+            const auto cam_dir = output / "InstaX3";
+            std::filesystem::create_directories(cam_dir);
+
+            std::ofstream preview_index(cam_dir / "preview_packets.csv");
+            std::ofstream preview_video(cam_dir / "preview_video.bin",
+                                        std::ios::binary);
+
+            if (!preview_index || !preview_video)
+                throw std::runtime_error("Cannot create preview files");
+
+            preview_index.exceptions(std::ios::failbit | std::ios::badbit);
+            preview_video.exceptions(std::ios::failbit | std::ios::badbit);
+
+            preview_index << "sequence,camera_timestamp,host_monotonic_ns,"
+                             "stream_type,stream_index,offset,size\n";
+
+            std::uint64_t preview_offset = 0;
+            std::uint64_t preview_count = 0;
+
             camera.start_card_recording();
             std::uint64_t initial_count;
             {
@@ -70,19 +96,49 @@ int main(int argc, char** argv) {
             const auto deadline = steady_clock::now() + std::chrono::seconds(seconds);
             while (!stop_requested && steady_clock::now() < deadline) {
                 if (!camera.connected()) throw std::runtime_error("X3 disconnected during card recording");
-                std::this_thread::sleep_for(milliseconds(100));
+                auto packet = camera.read(milliseconds(100));
+                if (!packet) continue;
+
+                preview_video.write(
+                    reinterpret_cast<const char*>(packet->bytes.data()),
+                    packet->bytes.size());
+
+                preview_index << packet->sequence << ','
+                    << packet->camera_timestamp << ','
+                    << packet->host_monotonic_ns << ','
+                    << static_cast<unsigned>(packet->stream_type) << ','
+                    << packet->stream_index << ','
+                    << preview_offset << ','
+                    << packet->bytes.size() << '\n';
+
+                preview_offset += packet->bytes.size();
+                ++preview_count;
             }
+            for (const auto& file : camera.stop_card_recording()) files << file << '\n';
+            files.close();
+            preview_index.close();
+            preview_video.close();
+
+            std::cout << "Preview packets: " << preview_count
+                      << ", queue drops: " << camera.dropped_packets()
+                      << std::endl;
+
+            if (preview_count == 0)
+                std::cerr << "WARNING: No preview packets during card recording\n";
+
+            camera.close();
             bool received_during_recording;
             {
                 std::lock_guard<std::mutex> lock(imu_mutex);
                 received_during_recording = imu_count > initial_count;
             }
-            for (const auto& file : camera.stop_card_recording()) files << file << '\n';
-            files.close();
-            camera.close();
-            imu.close();
-            if (!imu || !received_during_recording) throw std::runtime_error("X3 card recording completed but IMU data is missing or incomplete");
-            std::cout << "X3 IMU samples: " << imu_count << '\n';
+            if (!raw_only) {
+                imu.close();
+                if (!imu || !received_during_recording)
+                    throw std::runtime_error("X3 card recording completed but IMU data is missing or incomplete");
+                std::cout << "X3 IMU samples: " << imu_count << '\n';
+            }
+            if (raw_only && stop_requested) return 130;
             return 0;
         }
         std::ofstream video(output / "video.bin", std::ios::binary);

@@ -1,9 +1,10 @@
 /points:
   history: keep_last
-  depth: 5
+  depth: 10
   reliability: best_effort
+  durability: volatile
 /imu:
   history: keep_last
-  depth: 50
+  depth: 200
   reliability: best_effort
-
+  durability: volatile

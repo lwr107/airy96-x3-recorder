@@ -19,6 +19,12 @@ namespace {
 
 using sensor_msgs::msg::PointField;
 
+// Sample both host clocks at callback entry, before allocation or waiting for the CSV lock.
+struct CallbackTime {
+  std::chrono::steady_clock::time_point monotonic = std::chrono::steady_clock::now();
+  std::chrono::system_clock::time_point wall = std::chrono::system_clock::now();
+};
+
 PointField field(const char* name, std::uint32_t offset, std::uint8_t type) {
   PointField result;
   result.name = name;
@@ -91,7 +97,7 @@ class AiryNode : public rclcpp::Node {
     if (!log_path.empty()) {
       host_times_.open(log_path);
       if (!host_times_) throw std::runtime_error("Cannot open " + log_path);
-      host_times_ << "stream,header_sec,header_nanosec,host_monotonic_ns\n";
+      host_times_ << "stream,header_sec,header_nanosec,host_monotonic_ns,host_unix_ns\n";
     }
     driver_.start(config, {
         [this](const airy96::Frame& frame) { publish(frame); },
@@ -116,16 +122,18 @@ class AiryNode : public rclcpp::Node {
   }
 
   void record_time(const char* stream, const builtin_interfaces::msg::Time& header,
-                   std::chrono::steady_clock::time_point received) {
+                   const CallbackTime& received) {
     std::lock_guard<std::mutex> lock(time_mutex_);
     if (!host_times_.is_open()) return;
-    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-        received.time_since_epoch()).count();
-    host_times_ << stream << ',' << header.sec << ',' << header.nanosec << ',' << ns << '\n';
+    using namespace std::chrono;
+    const auto mono_ns = duration_cast<nanoseconds>(received.monotonic.time_since_epoch()).count();
+    const auto unix_ns = duration_cast<nanoseconds>(received.wall.time_since_epoch()).count();
+    host_times_ << stream << ',' << header.sec << ',' << header.nanosec << ','
+                << mono_ns << ',' << unix_ns << '\n';
   }
 
   void publish(const airy96::Frame& frame) {
-    const auto received = std::chrono::steady_clock::now();
+    const CallbackTime received;
     auto msg = std::make_unique<sensor_msgs::msg::PointCloud2>();
     msg->header.stamp = stamp(frame.timestamp);
     record_time("points", msg->header.stamp, received);
@@ -155,7 +163,7 @@ class AiryNode : public rclcpp::Node {
   }
 
   void publish(const airy96::Imu& sample) {
-    const auto received = std::chrono::steady_clock::now();
+    const CallbackTime received;
     auto msg = std::make_unique<sensor_msgs::msg::Imu>();
     msg->header.stamp = stamp(sample.timestamp);
     record_time("imu", msg->header.stamp, received);

@@ -12,7 +12,7 @@
 namespace instax3 {
 
 struct ImuSample {
-    std::int64_t camera_timestamp_us, host_monotonic_ns;
+    std::int64_t camera_timestamp_us, host_monotonic_ns, host_unix_ns;
     double ax, ay, az, gx, gy, gz;
 };
 using ImuCallback = std::function<void(const ImuSample&)>;

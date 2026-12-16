@@ -1,6 +1,9 @@
 __pycache__/
 *.pyc
 build/
+/build
+*.bak
+*.bak_*
 install/
 log/
 /outputs/
