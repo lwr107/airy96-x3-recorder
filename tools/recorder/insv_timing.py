@@ -43,7 +43,7 @@ def protobuf_fields(data):
 def timeline(path):
     # Compressed video packets in presentation order. Verify one packet/frame by decoded frame count
     # and use decoded best-effort timestamps as authoritative display-frame index.
-    cmd=['ffprobe','-v','error','-select_streams','v:0','-show_frames','-show_streams',
+    cmd=['ffprobe','-v','error','-threads','4','-select_streams','v:0','-show_frames','-show_streams',
          '-show_entries','frame=best_effort_timestamp,pts:stream=time_base,width,height,codec_name','-of','json',str(path)]
     proc=subprocess.run(cmd,stdout=subprocess.PIPE,stderr=subprocess.PIPE,check=True)
     if proc.stderr.strip(): raise ValueError('ffprobe decoding error: '+proc.stderr.decode(errors='replace')[:500])

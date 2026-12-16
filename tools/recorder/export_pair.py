@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Select and verify a complete X3 pair from this recording's SD card snapshots."""
+import hashlib
 import json
+import os
 import re
 import signal
 import subprocess
@@ -12,6 +14,14 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 PATTERN = re.compile(r"(.+)_(00|10)_(\d+)\.insv$", re.I)
+
+
+def sha(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(4 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def local_key(remote):
@@ -108,7 +118,41 @@ def verify_video(path):
     return stream[0]
 
 
-def run(binary, root, timeout, resume=False, idle_seconds=60):
+def downloaded_files(root):
+    """Match the saved SDK manifest to the two files confirmed for this recording."""
+    pair = select_pair(*[(root/name).read_text().splitlines() for name in (
+        "camera_files_before.txt", "camera_files_after.txt", "card_capture/camera_files.txt")])
+    entries = json.loads((root/"download_manifest.json").read_text())["files"]
+    if not pair or len(entries) != 2:
+        raise ValueError("Missing confirmed two-lens download manifest")
+    for remote in pair:
+        name = Path(unquote(urlsplit(remote).path)).name
+        data = entries[name]
+        path = root/name
+        if (path.is_symlink() or not path.is_file() or data["sd_path"] != remote or
+                data["sdk_return"] is not True or data["progress_complete"] is not True or
+                not data["sdk_total_bytes"] == data["sdk_current_bytes"] == data["size_bytes"] == path.stat().st_size > 0):
+            raise ValueError(f"Invalid downloaded original: {name}")
+        if "sha256" in data and data["sha256"] != sha(path):
+            raise ValueError(f"Downloaded original checksum mismatch: {name}")
+        yield path, data
+
+
+def remux(path, timeout, log):
+    target = path.with_suffix(".mp4")
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix=".remux-") as tmp:
+        pending = Path(tmp)/target.name
+        notice(f"正在生成并验证 {target.name}", log)
+        rc = invoke(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror", "-i",
+                     str(path), "-map", "0:v:0", "-map", "0:a?", "-c", "copy",
+                     "-movflags", "+faststart", str(pending)], timeout, log)
+        if rc:
+            raise ValueError(f"{target.name}: ffmpeg returned {rc}")
+        verify_video(pending)
+        pending.rename(target)
+
+
+def run(binary, root, timeout, resume=False, idle_seconds=60, download_only=False):
     before = (root/"camera_files_before.txt").read_text().splitlines()
     confirmed = (root/"card_capture"/"camera_files.txt").read_text().splitlines()
     attempts = root/"transfer_attempts"
@@ -164,7 +208,9 @@ def run(binary, root, timeout, resume=False, idle_seconds=60):
                 except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
                     notice(f"{name} 校验失败：{exc}", log)
                     continue
-                files[name] = {**data, "sd_path": remote, "evidence": str(evidence.relative_to(root))}
+                with path.open("rb") as downloaded:
+                    os.fsync(downloaded.fileno())
+                files[name] = {**data, "sha256": sha(path), "sd_path": remote, "evidence": str(evidence.relative_to(root))}
                 staged.append(path)
                 break
             else:
@@ -175,33 +221,43 @@ def run(binary, root, timeout, resume=False, idle_seconds=60):
         for src in staged:
             src.rename(root/src.name)
         pending_manifest.rename(root/"download_manifest.json")
-        remux_ok = True
-        for path in staged:
-            target = root/path.with_suffix(".mp4").name
-            temporary = attempts/(target.stem+".partial.mp4")
-            notice(f"正在生成并验证 {target.name}", log)
-            rc = invoke(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror", "-i",
-                         str(root/path.name), "-map", "0:v:0", "-map", "0:a?", "-c", "copy",
-                         "-movflags", "+faststart", str(temporary)], timeout, log)
-            if rc == 0:
-                try:
-                    verify_video(temporary)
-                    temporary.rename(target)
-                    continue
-                except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
-                    print(f"{target.name}: {exc}", file=log, flush=True)
-            remux_ok = False
-        return 0 if remux_ok else 7
+        if not download_only:
+            for path in staged:
+                remux(root/path.name, timeout, log)
+        return 0
 
 
 def terminate(signum, _):
     raise SystemExit(128 + signum)
 
 
+def resume_download(binary, root, timeout):
+    status_file = root.parent/"Airy96/capture_status.json"
+    capture = json.loads(status_file.read_text()) if status_file.is_file() else {}
+    if "delete_from_camera" not in capture:
+        return run(binary, root, timeout, resume=True)
+    if not (root/"download_manifest.json").exists():
+        run(binary, root, timeout, resume=True, download_only=True)
+    list(downloaded_files(root))
+    if capture["recording_status"] != "complete" or capture["forced_child_stop"]:
+        raise ValueError("INSVs saved, but the original sensor capture was incomplete")
+    capture.update(last_stage="finished", exit_code=0, export_exit_code=0)
+    tmp = status_file.with_suffix(".tmp")
+    tmp.write_text(json.dumps(capture, indent=2)+"\n")
+    tmp.replace(status_file)
+    if capture["delete_from_camera"]:
+        subprocess.run([sys.executable, str(Path(__file__).with_name("clean_camera.py")),
+                        binary, str(root.parent)], check=True)
+    return 0
+
+
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, terminate)
     try:
-        sys.exit(run(sys.argv[1], Path(sys.argv[2]), int(sys.argv[3]), "--resume" in sys.argv[4:]))
-    except (OSError, ValueError) as exc:
+        binary, root, timeout = sys.argv[1], Path(sys.argv[2]), int(sys.argv[3])
+        if "--resume" in sys.argv[4:]:
+            sys.exit(resume_download(binary, root, timeout))
+        sys.exit(run(binary, root, timeout, download_only="--download-only" in sys.argv[4:]))
+    except (KeyError, OSError, ValueError, subprocess.SubprocessError) as exc:
         print(exc, file=sys.stderr)
         sys.exit(6)

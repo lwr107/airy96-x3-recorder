@@ -76,6 +76,7 @@ def validate_download(path, manifest, legacy):
 
 
 def get_video(path):
+    print(f"Inspecting decoded frame timestamps in {path.name}", flush=True)
     pts, tb, stream = timeline(path)
     absolute = [round(p * tb * NS) for p in pts]
     relative = [round((p-pts[0]) * tb * NS) for p in pts]

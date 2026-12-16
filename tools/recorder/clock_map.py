@@ -234,6 +234,7 @@ def generate(session):
             fit = None, "missing_clock_seed"
         else:
             video = cam/summary["camera"][f"lens{lens}"]["mp4"]
+            print(f"Estimating cam{lens} clock offset from {video.name}", flush=True)
             fit = video_fit(video, times, calibration, lens, lidar, frame_seed)
         priority = ("camera_timestamp_ns", "candidate_camera_timestamp_ns", "pts_ns")
         streams[f"cam{lens}"] = {"source_fields": [k for k in priority if k in fields],
@@ -251,6 +252,10 @@ def generate(session):
         finally:
             tmp.unlink(missing_ok=True)
     print(dest)
+    for name, stream in streams.items():
+        offset = stream["offset_ns"]
+        value = f"{offset:+d} ns" if offset is not None else "unavailable"
+        print(f"  {name} to Airy96 clock offset = {value} ({stream['status']})")
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@
 """Finalize a newly captured V4.4 dataset, or work exclusively on a new offline copy."""
 import argparse
 import csv
+import errno
 import hashlib
 import json
 import os
@@ -18,7 +19,7 @@ from pathlib import Path
 
 import yaml
 
-from export_pair import PATTERN
+from export_pair import PATTERN, downloaded_files, remux, sha
 from imu_timing import AXES, process_imu
 from preview_mapping import SCALES
 
@@ -33,14 +34,6 @@ CLOCKS = ("batch_callback_host_monotonic_ns", "batch_callback_host_unix_ns",
 def check(ok, message):
     if not ok:
         raise ValueError(message)
-
-
-def sha(path):
-    digest = hashlib.sha256()
-    with path.open("rb") as f:
-        for block in iter(lambda: f.read(4 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def files(root):
@@ -721,33 +714,81 @@ def finalize(root, report, exit_code):
     return 0
 
 
+def process_capture(src, dest, timeout, remux_timeout, options):
+    """Inspect an isolated copy, publishing only after compact archive validation."""
+    a, x = src/"Airy96", src/"InstaX3"
+    capture = json.loads((a/"capture_status.json").read_text())
+    check(capture["recording_status"] == "complete" and not capture["forced_child_stop"]
+          and capture["exit_code"] == capture["export_exit_code"] == 0, "Capture or download incomplete")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".export-") as tmp:
+        work = Path(tmp)/dest.name
+        work.mkdir()
+        for folder in (a, x):
+            check(folder.is_dir() and not folder.is_symlink(), f"Invalid sensor folder {folder}")
+            inventory = files(folder)
+            target = work/folder.name
+            target.mkdir()
+            for name, path in inventory.items():
+                # Rebuild the small derived tables and report on retries of older captures.
+                if ((folder == a and name in ("recording_summary.json", "timestamps.csv", "analysis_exit_code.txt"))
+                        or (folder == x and name == "frame.csv")):
+                    continue
+                out = target/name
+                out.parent.mkdir(parents=True, exist_ok=True)
+                if (path.parent == a/"rosbag" or
+                        (path.parent == x and (path.suffix.lower() in (".insv", ".mp4") or name == "preview_video.bin"))):
+                    try:
+                        os.link(path, out)
+                        continue
+                    except OSError as exc:
+                        if exc.errno not in (errno.EXDEV, errno.EPERM, errno.EOPNOTSUPP, errno.EMLINK):
+                            raise
+                shutil.copyfile(path, out)
+        camera = work/"InstaX3"
+        with (camera/"export.log").open("a") as log:
+            for path, _ in list(downloaded_files(camera)):
+                if not path.with_suffix(".mp4").exists():
+                    remux(path, remux_timeout, log)
+        print(f"Inspecting {src.name} (timeout {timeout} s)", flush=True)
+        subprocess.run(["timeout", "-k", "5", str(timeout), sys.executable, str(HERE/"analyze_recording.py"),
+                        str(work), "--live", *options], check=True)
+        (work/"Airy96/analysis_exit_code.txt").write_text("0\n")
+        report = {"quality_pass": False, "cleanup": {"status": "skipped"}}
+        check(finalize(work, report, 0) == 0, "Archive validation or cleanup failed")
+        report.update(source=str(dest), analysis_source=str(src))
+        save_report(work, report)
+        check(not dest.exists() and not dest.is_symlink(), f"Output already exists: {dest}")
+        work.rename(dest)
+        print(f"Exported {dest}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     choice = parser.add_mutually_exclusive_group(required=True)
     choice.add_argument("--copy", nargs=2, type=Path, metavar=("SOURCE", "NEW_DIRECTORY"))
-    choice.add_argument("--new-capture", type=Path, help="internal recorder marker")
-    parser.add_argument("--exit-code", type=int, default=0)
+    choice.add_argument("--process", nargs=2, type=Path, metavar=("RAW_CAPTURE", "NEW_DIRECTORY"))
+    parser.add_argument("--timeout", type=int, default=3600)
+    parser.add_argument("--remux-timeout", type=int, default=900)
+    parser.add_argument("--analysis-options", nargs=argparse.REMAINDER, default=["--pairing-mode", "EXACT"])
     args = parser.parse_args()
+    src, dest = args.process or args.copy
+    src, root = src.resolve(strict=True), dest.resolve()
+    check(src.is_dir() and src != root and src not in root.parents and not dest.is_symlink()
+          and not root.exists(), "Output must be a new directory outside the source capture")
+    if args.process:
+        try:
+            process_capture(src, root, args.timeout, args.remux_timeout, args.analysis_options)
+        except subprocess.CalledProcessError as exc:
+            print(f"Inspection exited with code {exc.returncode}. Raw capture: {src}", file=sys.stderr)
+            return exc.returncode
+        return 0
     report = {"quality_pass": False, "cleanup": {"status": "skipped"}}
-    if args.copy:
-        src, dest = args.copy
-        src, root = src.resolve(strict=True), dest.resolve()
-        check(src.is_dir() and src != root and src not in root.parents and not dest.is_symlink(),
-              "离线输出必须在原目录外且尚不存在")
-        files(src)
-        root.mkdir(parents=True, exist_ok=False)
-    else:
-        marker = args.new_capture
-        check(marker.is_file() and not marker.is_symlink() and marker.parent.name == "Airy96"
-              and re.fullmatch(r"\.new-capture\.[a-zA-Z0-9]+", marker.name)
-              and marker.read_text().strip() == str(os.getppid()), "仅允许本次新录制归档")
-        root = marker.resolve().parents[1]
-        check(not (root/"recording_summary.json").exists(), "拒绝覆盖已有报告")
-        marker.unlink()
+    files(src)
+    root.mkdir(parents=True, exist_ok=False)
     try:
-        if args.copy:
-            shutil.copytree(src, root, dirs_exist_ok=True, symlinks=True, copy_function=shutil.copyfile)
-        return finalize(root, report, args.exit_code)
+        shutil.copytree(src, root, dirs_exist_ok=True, symlinks=True, copy_function=shutil.copyfile)
+        return finalize(root, report, 0)
     except Exception as exc:
         report.update(integrity="failed", quality_pass=False, archive_validation="failed", archive_error=f"{type(exc).__name__}: {exc}")
         if report["cleanup"]["status"] == "pending":

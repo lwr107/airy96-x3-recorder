@@ -24,6 +24,8 @@ bash record.sh --record "$(date +%Y%m%d_%H%M%S)" 20
 
 Use a new session name. A successful run writes the Airy96 bag and IMU callback timestamps, both original INSVs and remuxed MP4s, X3 frame and IMU tables, calibration, and a recording summary. Check `archive_validation`, `integrity`, and `imu_continuity.status` in the summary.
 
+Timestamp inspection decodes both INSVs and both MP4s. The default time limit for this step is 3600 seconds in both `record.sh` and `export.sh --offline`. For a longer capture, set `export RECORDER_ANALYSIS_TIMEOUT=7200` before starting. Exit code 124 from inspection leaves the raw capture on disk and skips clock estimation.
+
 By default, after archive validation, the recorder checks the SHA-256 of both Pico INSVs and MP4s, matches the connected X3 serial to the download evidence, and deletes the two recorded SD paths. It checks the card listing after deletion. Append `--keep-on-camera` to the recording command to keep both copies. A failed archive leaves the camera pair available.
 
 For an existing session, `export.sh` provides these operations:

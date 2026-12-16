@@ -42,9 +42,7 @@ if [[ $# == 0 ]]; then
     [[ $REPLY == [yY] ]] || exit 0
 fi
 
-pairing_options
-[[ -r $TOOLS/archive_recording.py && -s $TOOLS/x3_reference.yaml ]] || die '缺少归档程序或标定参考文件'
-for cmd in ip timeout lsusb ffprobe ffmpeg flock; do
+for cmd in ip timeout lsusb ffprobe flock; do
     command -v "$cmd" >/dev/null || die "缺少 $cmd"
 done
 exec 9<"$ROOT"
@@ -147,11 +145,11 @@ lsusb -d 2e1a:0002 >/dev/null || die '系统未检测到 Insta360 X3 USB 设备'
 mkdir -- "$OUT"
 AIRY="$OUT/Airy96"
 X3="$OUT/InstaX3"
+exec 8<"$OUT"
+flock -n 8 || die '录制目录正在使用'
 mkdir -- "$AIRY" "$X3"
 
-LIDAR_PID= BAG_PID= CAMERA_PID= EXPORT_PID= ANALYSIS_PID=
-ARCHIVE_MARKER="$(mktemp "$AIRY/.new-capture.XXXXXXXXXX")"
-printf '%s\n' "$$" > "$ARCHIVE_MARKER"
+LIDAR_PID= BAG_PID= CAMERA_PID= EXPORT_PID=
 CAPTURE_STATUS=incomplete
 PHASE=preflight
 EXPORT_RC=
@@ -208,54 +206,31 @@ finish() {
     stop_child "$LIDAR_PID" INT
     stop_child "$BAG_PID" INT
     stop_child "$EXPORT_PID" TERM
-    stop_child "$ANALYSIS_PID" TERM
-    organize || rc=1
-    "$PYTHON" - "$AIRY/capture_status.json" "$CAPTURE_STATUS" "$PHASE" "$rc" "$EXPORT_RC" "$STOP_RC" "$PARAMS" "$SECS" <<'PY'
+    organize || { rc=1; CAPTURE_STATUS=incomplete; }
+    "$PYTHON" - "$AIRY/capture_status.json" "$CAPTURE_STATUS" "$PHASE" "$rc" "$EXPORT_RC" "$STOP_RC" "$PARAMS" "$SECS" "$DELETE_FROM_CAMERA" <<'PY'
 import json, sys
 from pathlib import Path
 from yaml import safe_load
-path, recording, stage, rc, export_rc, stop_rc, params, seconds = sys.argv[1:]
+path, recording, stage, rc, export_rc, stop_rc, params, seconds, delete = sys.argv[1:]
 clock = safe_load(Path(params).read_text())["airy96"]["ros__parameters"].get("clock")
 out = Path(path); tmp = out.with_suffix('.tmp')
 tmp.write_text(json.dumps({"recording_status": recording, "last_stage": stage,
     "exit_code": int(rc), "export_exit_code": int(export_rc) if export_rc else None,
     "forced_child_stop": bool(int(stop_rc)), "airy96_clock": clock, "airy96_host_unix_required": True,
-    "requested_seconds": int(seconds), "recorder_version": "4.4-async-callback-continuity",
+    "delete_from_camera": bool(int(delete)), "requested_seconds": int(seconds), "recorder_version": "4.4-async-callback-continuity",
     "start_mode": "Airy96 warm-up followed by X3 SDK command"}, indent=2)+"\n")
 tmp.replace(out)
 PY
     [[ $? == 0 ]] || rc=1
-    if [[ ! -s $AIRY/recording_summary.json ]]; then
-        echo '正在检查录制文件和时间戳，分析结果将写入 recording_summary.json'
-        timeout -k 5 "$ANALYSIS_TIMEOUT" "$PYTHON" "$TOOLS/analyze_recording.py" "$OUT" \
-            --live "${PAIRING_ARGS[@]}" &
-        ANALYSIS_PID=$!
-        wait "$ANALYSIS_PID"
-        local analysis_rc=$?
-        if [[ $analysis_rc == 124 || $analysis_rc == 137 ]]; then
-            echo '时间戳分析超时，原始采集文件已保留' >&2
-        fi
-        printf '%s\n' "$analysis_rc" > "$AIRY/analysis_exit_code.txt"
-        [[ $rc != 0 ]] || rc=$analysis_rc
-    else
-        echo '本次录制目录出现已有分析报告，拒绝清理' >&2
-        rc=1
-    fi
-    "$PYTHON" "$TOOLS/archive_recording.py" --new-capture "$ARCHIVE_MARKER" --exit-code "$rc"
-    local archive_rc=$?
-    [[ $rc != 0 ]] || rc=$archive_rc
     release_network
     if [[ $rc == 0 ]]; then
+        printf 'Raw capture saved. To export later: bash export.sh %q\n' "$OUT"
         if [[ $DELETE_FROM_CAMERA == 1 ]]; then
             "$PYTHON" "$TOOLS/clean_camera.py" "$BUILD/x3_transfer" "$OUT" || {
                 rc=$?
-                echo "Archive saved. Retry card cleanup: bash export.sh --delete-from-camera '$OUT'" >&2
+                printf 'Retry card cleanup: bash export.sh --delete-from-camera %q\n' "$OUT" >&2
             }
         fi
-        "$PYTHON" "$TOOLS/clock_map.py" "$OUT" || {
-            rc=$?
-            echo "Archive saved. Retry clock mapping with: bash export.sh --clock-map '$OUT'" >&2
-        }
     fi
     echo "录制目录 $OUT"
     exit "$rc"
@@ -318,7 +293,7 @@ fi
 PHASE=export
 [[ -s $X3/card_capture/camera_files.txt ]] || die '缺少 X3 StopRecording 文件列表'
 echo '采集结束，正在从 X3 SD 卡导出双路视频'
-"$PYTHON" "$TOOLS/export_pair.py" "$BUILD/x3_transfer" "$X3" "$DOWNLOAD_TIMEOUT" 9>&- &
+"$PYTHON" "$TOOLS/export_pair.py" "$BUILD/x3_transfer" "$X3" "$DOWNLOAD_TIMEOUT" --download-only 9>&- &
 EXPORT_PID=$!
 if wait "$EXPORT_PID"; then
     EXPORT_RC=0

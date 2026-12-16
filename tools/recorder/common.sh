@@ -21,7 +21,7 @@ download_timeout() {
 }
 
 pairing_options() {
-    ANALYSIS_TIMEOUT="${RECORDER_ANALYSIS_TIMEOUT:-600}"
+    ANALYSIS_TIMEOUT="${RECORDER_ANALYSIS_TIMEOUT:-3600}"
     [[ $ANALYSIS_TIMEOUT =~ ^[1-9][0-9]{0,8}$ ]] || die 'RECORDER_ANALYSIS_TIMEOUT 必须是正整数'
     PAIRING_ARGS=(--pairing-mode "${PAIRING_MODE:-EXACT}")
     case "${PAIRING_MODE:-EXACT}" in

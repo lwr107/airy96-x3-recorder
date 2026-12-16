@@ -7,10 +7,22 @@ import sys
 from urllib.parse import unquote, urlsplit
 
 from archive_recording import check, info
-from export_pair import PATTERN
+from export_pair import PATTERN, downloaded_files
 
 
 def verified_pair(session):
+    if not (session/"recording_summary.json").exists():
+        capture = json.loads((session/"Airy96/capture_status.json").read_text())
+        check(capture["recording_status"] == "complete" and not capture["forced_child_stop"]
+              and capture["exit_code"] == capture["export_exit_code"] == 0,
+              "Raw capture or download incomplete")
+        entries = [data for _, data in downloaded_files(session/"InstaX3")]
+        serials = {data.get("camera_serial") for data in entries}
+        check(len(serials) == 1 and all(serials), "Missing or mismatched download camera serial")
+        for data in entries:
+            check(data.get("sha256") and int(data["video_packet_scan"]["nb_read_packets"]) > 0,
+                  "Missing verified original checksum or packet scan")
+        return serials.pop(), [data["sd_path"] for data in entries]
     report = json.loads((session/"recording_summary.json").read_text())
     check(report.get("archive_validation") == "pass", "Archive validation did not pass")
     serials, groups, paths = set(), set(), []
