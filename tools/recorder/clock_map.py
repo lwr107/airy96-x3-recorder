@@ -1,4 +1,4 @@
-"""Estimate one offset per X3 stream from motion in a completed compact archive."""
+"""Estimate X3 timestamp offsets from motion in a completed compact archive."""
 import argparse
 import csv
 import json
@@ -139,9 +139,7 @@ def rotation_angle(cv, prev, image, mask, camera, distortion, xi):
     return np.linalg.norm(cv.Rodrigues(rotation)[0])
 
 
-def video_fit(path, stamps, calibration, lens, lidar, seed):
-    if len(stamps) < 61 or np.any(np.diff(stamps) <= 0):
-        return None, "insufficient_or_nonmonotonic_frames"
+def video_angles(path, frame_count, calibration, lens):
     params = calibration["cam"+str(lens)]
     if (not params["intrinsics"] or not params["distortion"] or
             calibration["projection_model"] != "mei_brown_v3"):
@@ -165,7 +163,7 @@ def video_fit(path, stamps, calibration, lens, lidar, seed):
     angles, prev = [], None
     with subprocess.Popen(cmd, stdout=subprocess.PIPE) as proc:
         try:
-            for _ in stamps:
+            for _ in range(frame_count):
                 buf = proc.stdout.read(360*360)
                 if len(buf) != 360*360:
                     raise ValueError(f"Short decoded video: {path.name}")
@@ -178,11 +176,75 @@ def video_fit(path, stamps, calibration, lens, lidar, seed):
         finally:
             if proc.poll() is None:
                 proc.kill()
-    duration = np.diff(stamps)
-    return estimate(stamps[:-1]+duration//2, angles/(duration/NS), lidar, seed, duration)
+    return np.asarray(angles), None
 
 
-def generate(session):
+def lens_clock_map(path, rows, calibration, lens, lidar, start_airy_ns, imu_seed):
+    camera_fields = ("camera_timestamp_ns", "candidate_camera_timestamp_ns")
+    fields = [next((k for k in camera_fields if row[k]), None) for row in rows]
+    matched = np.array([i for i, field in enumerate(fields) if field], dtype=np.intp)
+    camera_times = np.array([int(rows[i][fields[i]]) for i in matched], dtype=np.int64)
+    used_fields = [k for k in camera_fields if k in fields]
+    angles, video_error = None, None
+
+    def fit(indices, times, source_fields, seed):
+        nonlocal angles, video_error
+        # A rotation is between consecutive decoded frames. Across a missing
+        # timestamp, its duration cannot be inferred from the next matched row.
+        adjacent = np.diff(indices) == 1
+        if seed is None:
+            offset, status = None, "missing_clock_seed"
+        elif adjacent.sum() < 60 or np.any(np.diff(times) <= 0):
+            offset, status = None, "insufficient_or_nonmonotonic_frames"
+        else:
+            if angles is None and video_error is None:
+                angles, video_error = video_angles(path, len(rows), calibration, lens)
+            if video_error:
+                offset, status = None, video_error
+            else:
+                duration = np.diff(times)[adjacent]
+                midpoint = times[:-1][adjacent] + duration//2
+                speed = angles[indices[:-1][adjacent]] / (duration/NS)
+                offset, status = estimate(midpoint, speed, lidar, seed, duration)
+        return {"source_fields": source_fields, "offset_ns": offset, "status": status}
+
+    camera_seed = imu_seed
+    if start_airy_ns is not None and len(matched):
+        camera_seed = start_airy_ns - int(camera_times[0])
+        if matched[0] != 0:
+            camera_seed += int(rows[matched[0]]["pts_ns"]) - int(rows[0]["pts_ns"])
+    if len(matched) == len(rows):
+        return fit(matched, camera_times, used_fields, camera_seed)
+
+    pts = np.array([int(row["pts_ns"]) for row in rows], dtype=np.int64)
+    pts_seed = None if start_airy_ns is None else start_airy_ns - int(pts[0])
+    primary = fit(np.arange(len(rows)), pts, ["pts_ns"], pts_seed)
+    if len(matched):
+        partial = fit(matched, camera_times, used_fields, camera_seed)
+        partial.update(timestamped_frames=len(matched), total_frames=len(rows))
+        primary["camera_time_mapping"] = partial
+    return primary
+
+
+def clock_comparison(streams):
+    """Compare only offsets whose input is in the X3 device timestamp domain."""
+    result = {}
+    imu = streams["imu"]
+    if imu["source_fields"] != ["camera_timestamp_ns"] or imu["offset_ns"] is None:
+        return result
+    for lens in ("cam0", "cam1"):
+        mapping = streams[lens].get("camera_time_mapping", streams[lens])
+        fields = mapping["source_fields"]
+        if (fields and set(fields) <= {"camera_timestamp_ns", "candidate_camera_timestamp_ns"}
+                and mapping["offset_ns"] is not None):
+            result[lens] = {
+                "camera_source_fields": fields,
+                "effective_camera_minus_imu_offset_ns": mapping["offset_ns"] - imu["offset_ns"],
+            }
+    return result
+
+
+def generate(session, destination=None):
     summary = json.loads((session/"recording_summary.json").read_text())
     if summary.get("archive_validation") != "pass" or summary["capture"]["airy96_clock"] != "sensor":
         raise ValueError("Requires a validated compact archive recorded in Airy96 sensor-clock mode")
@@ -219,31 +281,22 @@ def generate(session):
     calibration = yaml.safe_load((session/"calibration.yaml").read_text())
     starts = [r["host_monotonic_ns"] for r in summary["capture"].get("camera_sdk_events", [])
               if r["call"] == "StartRecording" and r["step"] == "begin"]
+    start_airy_ns = lidar_minus_host + starts[0] if starts else None
     for lens, code in enumerate(("00", "10")):
         rows = sorted((r for r in frames if r["lens_id"] == code), key=lambda r: int(r["frame_index"]))
         if [int(r["frame_index"]) for r in rows] != list(range(len(rows))) or not rows:
             raise ValueError(f"Invalid frame indices for lens {code}")
-        fields = ["camera_timestamp_ns" if r["camera_timestamp_ns"] else "candidate_camera_timestamp_ns" for r in rows]
-        use_pts = any(not r[k] for r, k in zip(rows, fields))
-        if use_pts:
-            fields = ["pts_ns"]*len(rows)
-        times = np.array([int(r[k]) for r, k in zip(rows, fields)], dtype=np.int64)
-        # The SDK recording event seeds the frame search even for PTS-only files.
-        frame_seed = lidar_minus_host+starts[0]-int(times[0]) if starts else (None if use_pts else seed)
-        if frame_seed is None:
-            fit = None, "missing_clock_seed"
-        else:
-            video = cam/summary["camera"][f"lens{lens}"]["mp4"]
-            print(f"Estimating cam{lens} clock offset from {video.name}", flush=True)
-            fit = video_fit(video, times, calibration, lens, lidar, frame_seed)
-        priority = ("camera_timestamp_ns", "candidate_camera_timestamp_ns", "pts_ns")
-        streams[f"cam{lens}"] = {"source_fields": [k for k in priority if k in fields],
-                                 "offset_ns": fit[0], "status": fit[1]}
+        video = cam/summary["camera"][f"lens{lens}"]["mp4"]
+        print(f"Estimating cam{lens} clock offset from {video.name}", flush=True)
+        streams[f"cam{lens}"] = lens_clock_map(video, rows, calibration, lens, lidar, start_airy_ns, seed)
 
     doc = {"model": "constant_offset", "formula": "airy96_ns = x3_ns + offset_ns",
            "airy96_range_ns": [int(lidar[0][0]), int(lidar[0][-1])], "streams": streams}
-    dest = session/"x3_to_airy96.yaml"
-    with tempfile.NamedTemporaryFile(mode="w", newline="", dir=session, delete=False) as out:
+    doc["device_offset_comparison"] = clock_comparison(streams)
+    doc["comparison_convention"] = ("effective_camera_minus_imu_offset_ns = camera_to_airy_offset_ns "
+                                    "- imu_to_airy_offset_ns; excludes video PTS; exposure phase unverified")
+    dest = destination if destination is not None else session/"x3_to_airy96.yaml"
+    with tempfile.NamedTemporaryFile(mode="w", newline="", dir=dest.parent, delete=False) as out:
         tmp = Path(out.name)
         try:
             yaml.safe_dump(doc, out, sort_keys=False)
@@ -253,15 +306,19 @@ def generate(session):
             tmp.unlink(missing_ok=True)
     print(dest)
     for name, stream in streams.items():
-        offset = stream["offset_ns"]
-        value = f"{offset:+d} ns" if offset is not None else "unavailable"
-        print(f"  {name} to Airy96 clock offset = {value} ({stream['status']})")
+        for mapping in (stream, stream.get("camera_time_mapping")):
+            if mapping is not None:
+                offset = mapping["offset_ns"]
+                value = f"{offset:+d} ns" if offset is not None else "unavailable"
+                print(f"  {name} {', '.join(mapping['source_fields'])} to Airy96 = {value} ({mapping['status']})")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("session", type=Path)
+    parser.add_argument("--output", type=Path, help="Write the mapping to this file (default: session/x3_to_airy96.yaml)")
     try:
-        generate(parser.parse_args().session.resolve(strict=True))
+        args = parser.parse_args()
+        generate(args.session.resolve(strict=True), args.output)
     except (OSError, ValueError, sqlite3.Error) as exc:
         sys.exit(str(exc))

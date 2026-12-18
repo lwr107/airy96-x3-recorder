@@ -318,6 +318,45 @@ class ArchiveFrameTests(unittest.TestCase):
 
 
 class MotionClockMapTests(unittest.TestCase):
+    def test_device_offset_comparison_excludes_pts_only_and_missing_motion(self):
+        from clock_map import clock_comparison
+        imu = dict(source_fields=["camera_timestamp_ns"], offset_ns=8_977_434_000_000)
+        pts = dict(source_fields=["pts_ns"], offset_ns=9_060_358_000_000)
+        candidate = dict(source_fields=["candidate_camera_timestamp_ns"], offset_ns=8_978_444_000_000)
+        streams = dict(imu=imu, cam0=dict(pts, camera_time_mapping=candidate), cam1=pts)
+        self.assertEqual(clock_comparison(streams), {"cam0": {
+            "camera_source_fields": ["candidate_camera_timestamp_ns"],
+            "effective_camera_minus_imu_offset_ns": 1_010_000_000}})
+        streams["cam0"] = dict(candidate, offset_ns=None)
+        self.assertEqual(clock_comparison(streams), {})
+
+    def test_partial_camera_timeline_uses_only_adjacent_matched_frames(self):
+        import numpy as np
+        from clock_map import lens_clock_map
+
+        period, origin, start = 33_000_000, 81_000_000_000, 9_000_000_000_000
+        rows = [dict(pts_ns=str(i*period), camera_timestamp_ns="",
+                     candidate_camera_timestamp_ns=str(origin+i*period) if i not in (0, 40) else "")
+                for i in range(90)]
+        angles = np.arange(89, dtype=float)
+        with patch("clock_map.video_angles", return_value=(angles, None)) as decode, \
+                patch("clock_map.estimate", side_effect=[(start, "motion_estimated"),
+                                                        (start-origin, "motion_estimated")]) as estimate:
+            mapping = lens_clock_map(None, rows, {}, 0, None, start, None)
+        decode.assert_called_once()
+        self.assertEqual(mapping["source_fields"], ["pts_ns"])
+        self.assertEqual(mapping["offset_ns"], start)
+        self.assertEqual(mapping["camera_time_mapping"], dict(
+            source_fields=["candidate_camera_timestamp_ns"], offset_ns=start-origin,
+            status="motion_estimated", timestamped_frames=88, total_frames=90))
+        primary, partial = estimate.call_args_list
+        self.assertEqual(primary.args[3], start)
+        self.assertEqual(partial.args[3], start-origin)
+        keep = np.delete(np.arange(89), [0, 39, 40])
+        np.testing.assert_array_equal(partial.args[0], origin+keep*period+period//2)
+        np.testing.assert_allclose(partial.args[1], angles[keep]/(period/1e9))
+        np.testing.assert_array_equal(partial.args[4], np.full(len(keep), period))
+
     def test_offset_sign_and_unobservable_lags(self):
         import numpy as np
         from clock_map import estimate
