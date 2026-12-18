@@ -57,6 +57,46 @@ class CardCleanupTests(unittest.TestCase):
                 verified_pair(session)
 
 
+class OfflineInspectionTests(unittest.TestCase):
+    def test_raw_lens_timelines_and_existing_mp4_checks(self):
+        export = Path(__file__).resolve().parents[2]/"export.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = Path(tmp)/"raw"
+            camera = raw/"InstaX3"
+            camera.mkdir(parents=True)
+            (raw/"Airy96").mkdir()
+            (camera/"imu_sdk_raw.csv").write_text(
+                "batch_id,sample_index,batch_size,camera_timestamp_ns,host_monotonic_ns,ax,ay,az,gx,gy,gz\n"
+                "0,0,1,1000,2000,0,0,0,0,0,0\n")
+            for name in ("exposure_sdk_raw.csv", "preview_callbacks_raw.csv"):
+                (camera/name).touch()
+            lens0, lens1 = [camera/f"VID_20261216_011039_{lens}_088.insv" for lens in ("00", "10")]
+            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=size=32x32",
+                            "-frames:v", "2", "-c:v", "mpeg4", "-f", "mp4", str(lens0)], check=True)
+            lens1.write_bytes(lens0.read_bytes())
+
+            def inspect(name):
+                dest = Path(tmp)/name
+                subprocess.run(["bash", str(export), "--offline", str(raw), str(dest)], check=True)
+                return json.loads((dest/"Airy96/recording_summary.json").read_text())
+
+            report = inspect("originals")
+            for lens in ("lens0", "lens1"):
+                video = report["camera"][lens]
+                self.assertEqual(video["video_status"], "measured")
+                self.assertEqual(video["insv_video"]["frame_count"], 2)
+                self.assertEqual(video["mp4_video"]["status"], "absent")
+            self.assertEqual(list(camera.glob("*.mp4")), [])
+
+            lens0.with_suffix(".mp4").write_bytes(lens0.read_bytes())
+            lens1.with_suffix(".mp4").write_bytes(b"damaged MP4")
+            report = inspect("existing_remuxes")
+            self.assertEqual(report["camera"]["lens0"]["mp4_video"]["frame_count"], 2)
+            self.assertEqual(report["camera"]["lens0"]["video_status"], "measured")
+            self.assertNotEqual(report["camera"]["lens1"]["video_status"], "measured")
+            self.assertTrue(any("lens1 video" in issue for issue in report["issues"]["integrity"]))
+
+
 class TimingTests(unittest.TestCase):
     def test_ordered_matching_allows_drops_and_uses_each_row_once(self):
         x = [0, 30, 31, 64, 186, 216, 245]

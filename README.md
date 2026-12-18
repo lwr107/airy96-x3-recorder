@@ -19,29 +19,44 @@ The X3 binaries go under `../build/x3-recorder`. Set `SDK_ROOT` if your extracte
 
 ```bash
 export DATA_ROOT=/home/pi/Documents/data
-bash record.sh --record "$(date +%Y%m%d_%H%M%S)" 20
+session="$(date +%Y%m%d_%H%M%S)"
+bash record.sh --record "$session" 20
 ```
 
-Use a new session name. A successful run writes the Airy96 bag and IMU callback timestamps, both original INSVs and remuxed MP4s, X3 frame and IMU tables, calibration, and a recording summary. Check `archive_validation`, `integrity`, and `imu_continuity.status` in the summary.
+Use a new session name. Recording saves the Airy96 bag and callback timestamps, X3 raw timing logs, both original INSVs, and the download manifest. See `Airy96/capture_status.json` for the capture and download status.
 
-Timestamp inspection decodes both INSVs and both MP4s. The default time limit for this step is 3600 seconds in both `record.sh` and `export.sh --offline`. For a longer capture, set `export RECORDER_ANALYSIS_TIMEOUT=7200` before starting. Exit code 124 from inspection leaves the raw capture on disk and skips clock estimation.
+By default, after a successful capture and download, the recorder verifies both local INSVs using SDK byte counts, video packet scans and SHA-256 checksums. It then matches the connected X3 serial to the manifest, deletes the two recorded SD paths and confirms their removal. This happens before offline inspection. Append `--keep-on-camera` to the recording command to retain the SD copies.
 
-By default, after archive validation, the recorder checks the SHA-256 of both Pico INSVs and MP4s, matches the connected X3 serial to the download evidence, and deletes the two recorded SD paths. It checks the card listing after deletion. Append `--keep-on-camera` to the recording command to keep both copies. A failed archive leaves the camera pair available.
+After recording, run the full export on a processing host with ROS 2 Humble, FFmpeg, NumPy, PyYAML and OpenCV. The camera can be disconnected.
 
-For an existing session, `export.sh` provides these operations:
+```bash
+bash export.sh "$DATA_ROOT/$session"
+```
+
+The default destination is `${DATA_ROOT}/${session}_exported`. An optional second argument selects a new archive directory outside the raw session. Export remuxes both lenses to MP4, compares the decoded INSV and MP4 frame timestamps, inspects the IMU and lidar data, and validates a compact archive. The archive contains the original media, MP4s, bag, derived timing tables, calibration and `recording_summary.json`. Check `archive_validation`, `integrity` and `imu_continuity.status` in that summary. Clock estimation runs after archive validation and writes `x3_to_airy96.yaml`.
+
+The inspection time limit defaults to 3600 seconds for both the full export and `--offline`. Set `RECORDER_ANALYSIS_TIMEOUT=7200` for a longer inspection. If inspection times out, the command returns 124 and the raw session remains available for another export.
+
+To export several raw sessions in order, pass their folders after `--batch`. Each gets its own sibling `_exported` directory and clock map. The batch stops at the first error and preserves earlier exports.
+
+```bash
+bash export.sh --batch "$DATA_ROOT/20261218_173008" "$DATA_ROOT/20261218_173839"
+```
+
+### Other export commands
 
 | Command | Input and output |
 | --- | --- |
-| `bash export.sh --delete-from-camera SESSION` | Retry deletion of a validated pair. Requires download evidence with the X3 serial. |
+| `bash export.sh --delete-from-camera SESSION` | Delete the recorded pair after verifying the local INSVs in a raw session, or the archived INSVs and MP4s in a validated archive. Requires the matching X3. |
 | `bash export.sh --clear-camera-insv` | Permanently erase every INSV in the connected X3's current listing, including sequences without a Pico backup. |
-| `bash export.sh --resume-export SESSION` | Retry X3 card transfer and MP4 remux using that session's saved file lists. Requires the connected X3 and an unpublished pair. |
-| `bash export.sh --offline RAW_SESSION NEW_RESULTS` | Read a raw capture and write timing analysis into a new results directory. |
-| `bash export.sh --archive-copy ANALYZED_SESSION NEW_ARCHIVE` | Validate and compact a copy of a complete analyzed capture with its original inputs and media. |
-| `bash export.sh --clock-map SESSION` | Generate or replace `SESSION/x3_to_airy96.yaml` with one clock offset per X3 stream. |
+| `bash export.sh --resume-export SESSION` | Retry the X3 download using the saved file lists. For current recordings, verify the pair and apply the session's original card-deletion setting. Older recordings without this setting also remux on transfer. |
+| `bash export.sh --offline RAW_SESSION NEW_RESULTS` | Decode the original INSVs, compare any existing MP4s, and write timing tables and `Airy96/recording_summary.json` in a new results directory. |
+| `bash export.sh --archive-copy ANALYZED_SESSION NEW_ARCHIVE` | Validate and compact a copy of a complete analyzed capture with its original inputs and media, then estimate clock offsets. |
+| `bash export.sh --clock-map ARCHIVE` | Regenerate `ARCHIVE/x3_to_airy96.yaml` from a validated compact archive recorded in Airy96 sensor-clock mode. |
 
 ### Mapping X3 timestamps to Airy96 sensor time
 
-`record.sh` and `export.sh --archive-copy` run the clock mapper after the archive passes validation. Install `python3-numpy`, `python3-yaml`, `python3-opencv`, and `ffmpeg` on the processing host. The sidecar is separate from the archive's integrity manifest and can be regenerated. The source timestamps are preserved.
+The clock map in the archive gives a per-stream offset estimate and status. The sidecar is separate from the archive's integrity manifest and can be regenerated from the source timestamps.
 
 Read the entry for `imu`, `cam0` (lens 00), or `cam1` (lens 10). When the offset is available, take the first populated column in its ordered `source_fields` from `InstaX3/imu.csv` or `InstaX3/frame.csv` and compute `airy96_ns = x3_ns + offset_ns` using integers. Use estimates within the inclusive `airy96_range_ns` for this session. The model assumes equal clock rates; it does not measure drift. If a lens lacks a complete camera timeline, the mapper fits that lens's PTS directly.
 

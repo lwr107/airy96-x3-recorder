@@ -84,7 +84,7 @@ def get_video(path):
                                "frame_intervals": stats(intervals(relative))}
 
 
-def analyze_cameras(src, out, issue):
+def analyze_cameras(src, out, issue, *, require_mp4):
     named = defaultdict(list)
     for path in src.glob("*"):
         match = LENS_PATTERN.fullmatch(path.name)
@@ -126,10 +126,13 @@ def analyze_cameras(src, out, issue):
             try:
                 pts, rel, info["insv_video"] = get_video(path)
                 mp4 = path.with_suffix(".mp4")
-                _, mp4_rel, info["mp4_video"] = get_video(mp4)
-                info["mp4"] = mp4.name
-                if len(rel) != len(mp4_rel) or any(abs(a-b) > 1_000_000 for a, b in zip(rel, mp4_rel)):
-                    raise ValueError("INSV and MP4 decoded frame timelines differ")
+                if require_mp4 or mp4.exists() or mp4.is_symlink():
+                    _, mp4_rel, info["mp4_video"] = get_video(mp4)
+                    info["mp4"] = mp4.name
+                    if len(rel) != len(mp4_rel) or any(abs(a-b) > 1_000_000 for a, b in zip(rel, mp4_rel)):
+                        raise ValueError("INSV and MP4 decoded frame timelines differ")
+                else:
+                    info["mp4_video"] = {"status": "absent"}
                 info["video_status"] = "measured"
             except (OSError, ValueError, subprocess.CalledProcessError) as exc:
                 issue("integrity", f"{label} video: {exc}")
@@ -492,7 +495,7 @@ def run(src, out, live=False, *, mode=None, anchors=None, threshold_ns=None, max
 
     capture_file = source_lidar/"capture_status.json"
     capture = section("capture status", lambda: json.loads(capture_file.read_text()), {}) if capture_file.is_file() else {}
-    cameras, frames = section("camera files", lambda: analyze_cameras(source_camera, camera, issue),
+    cameras, frames = section("camera files", lambda: analyze_cameras(source_camera, camera, issue, require_mp4=live),
                               ({}, {i: ([], {}, "unsupported") for i in (0, 1)}))
     imu = section("IMU callbacks", lambda: process_imu(
         read_csv(source_camera/"imu_sdk_raw.csv"), read_csv(source_camera/"imu_sdk_batches_raw.csv", optional=True),

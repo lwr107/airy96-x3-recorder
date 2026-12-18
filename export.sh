@@ -8,16 +8,42 @@ usage() {
     cat <<'EOF'
 Usage:
   bash export.sh RAW_SESSION [NEW_ARCHIVE]        Remux, inspect, archive and estimate clock offsets offline
-  bash export.sh --delete-from-camera SESSION    Delete one verified downloaded pair from its X3
+  bash export.sh --batch RAW_SESSION [...]        Export each session to its sibling RAW_SESSION_exported
+  bash export.sh --delete-from-camera SESSION     Delete one verified downloaded pair from its X3
   bash export.sh --clear-camera-insv              Permanently erase ALL existing camera INSVs, including unbacked ones
-  bash export.sh --clock-map SESSION                Estimate X3 IMU and lens times on the Airy96 clock
+  bash export.sh --clock-map ARCHIVE              Estimate X3 IMU and lens times on the Airy96 clock
   bash export.sh --resume-export SESSION          Retry the recorded X3 pair download
-  bash export.sh --offline SESSION NEW_RESULTS    Analyze raw sensor data and timestamps
+  bash export.sh --offline RAW_SESSION NEW_DIR    Write timing diagnostics from raw data and any existing MP4s
   bash export.sh --archive-copy ANALYZED NEW_DIR  Validate and export a compact archive on a new copy
 EOF
 }
 
+open_raw_session() {
+    OUT="$(cd -- "$1" && pwd -P)" || die "Missing raw session: $1"
+    exec 8<"$OUT"
+    flock -ns 8 || die 'Capture or download is still running'
+    if [[ -r /opt/ros/humble/setup.bash ]]; then source /opt/ros/humble/setup.bash; fi
+}
+
+export_session() (
+    open_raw_session "$1"
+    DEST=${2:-${OUT}_exported}
+    pairing_options
+    download_timeout
+    "$PYTHON" "$TOOLS/archive_recording.py" --process "$OUT" "$DEST" \
+        --timeout "$ANALYSIS_TIMEOUT" --remux-timeout "$DOWNLOAD_TIMEOUT" --analysis-options "${PAIRING_ARGS[@]}"
+    exec "$PYTHON" "$TOOLS/clock_map.py" "$DEST"
+)
+
 case "${1:-}" in
+    --batch)
+        shift
+        (( $# > 0 )) || { usage >&2; exit 2; }
+        for session in "$@"; do
+            printf 'Exporting %s\n' "$session"
+            export_session "$session"
+        done
+        ;;
     --delete-from-camera|--clear-camera-insv)
         if [[ $1 == --clear-camera-insv ]]; then
             [[ $# == 1 ]] || { usage; exit 2; }
@@ -43,8 +69,9 @@ case "${1:-}" in
         ;;
     --offline)
         [[ $# == 3 ]] || { usage; exit 2; }
+        open_raw_session "$2"
         pairing_options
-        exec timeout -k 5 "$ANALYSIS_TIMEOUT" "$PYTHON" "$TOOLS/analyze_recording.py" "$2" --output "$3" "${PAIRING_ARGS[@]}"
+        exec timeout -k 5 "$ANALYSIS_TIMEOUT" "$PYTHON" "$TOOLS/analyze_recording.py" "$OUT" --output "$3" "${PAIRING_ARGS[@]}"
         ;;
     --resume-export)
         [[ $# == 2 ]] || { usage; exit 2; }
@@ -66,15 +93,6 @@ case "${1:-}" in
     -*|'') usage >&2; exit 2 ;;
     *)
         [[ $# == 1 || $# == 2 ]] || { usage; exit 2; }
-        OUT="$(cd -- "$1" && pwd -P)" || die "Missing raw session: $1"
-        DEST=${2:-${OUT}_exported}
-        exec 8<"$OUT"
-        flock -ns 8 || die 'Capture or download is still running'
-        if [[ -r /opt/ros/humble/setup.bash ]]; then source /opt/ros/humble/setup.bash; fi
-        pairing_options
-        download_timeout
-        "$PYTHON" "$TOOLS/archive_recording.py" --process "$OUT" "$DEST" \
-            --timeout "$ANALYSIS_TIMEOUT" --remux-timeout "$DOWNLOAD_TIMEOUT" --analysis-options "${PAIRING_ARGS[@]}"
-        exec "$PYTHON" "$TOOLS/clock_map.py" "$DEST"
+        export_session "$@"
         ;;
 esac
